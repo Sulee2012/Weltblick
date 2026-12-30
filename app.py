@@ -1,360 +1,472 @@
-# ============================================================
-# Weltblick v0.1 (nicht getestet)
-# Privat, nur auf Knopfdruck: Zusammenfassen · Einfacher erklären ·
-# Vorlesen · Unterschiede zeigen. Nichts wird gespeichert (nur Sitzung).
-# Secrets: GROQ_API_KEY, GUARDIAN_API_KEY (optional)
-# ============================================================
-import re, json, time, html, hashlib, asyncio
-import urllib.request, urllib.parse
+import asyncio
+import hashlib
+import html
+import re
 import xml.etree.ElementTree as ET
-import streamlit as st
-from groq import Groq
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from zoneinfo import ZoneInfo
 
+import requests
+import streamlit as st
+
+VERSION = "v0.2"
 st.set_page_config(page_title="Weltblick", page_icon="🌍", layout="centered")
 
-# ---------------- Quellen (feste Reihenfolge, neue Quelle = neuer Eintrag) ----------------
-QUELLEN = [
-    {"id": "tagesschau", "name": "Tagesschau", "sprache": "de"},
-    {"id": "guardian", "name": "The Guardian", "sprache": "en"},
-    {"id": "bbc", "name": "BBC World", "sprache": "en"},
-]
-TAGESSCHAU_RESSORTS = {"ausland", "inland", "wissen"}   # kein Sport, keine Wirtschaft/Börse
-GUARDIAN_SECTIONS = "world|politics|science|environment"
-BBC_FEED = "https://feeds.bbci.co.uk/news/world/rss.xml"
-ANZAHL_NORMAL, ANZAHL_EINFACH = 10, 5
-MAX_ZEICHEN_ARTIKEL = 6000
-MAX_ZEICHEN_VERGLEICH = 3000
-STIMME = "de-DE-KatjaNeural"
-HEADERS = {"User-Agent": "Weltblick/0.1 (privat, nicht-kommerziell)"}
+UA = {"User-Agent": "Mozilla/5.0 (Weltblick, privater Nachrichtenleser)"}
+TZ = ZoneInfo("Europe/Berlin")
+GROQ_MODELL = "llama-3.3-70b-versatile"
+EPOCHE = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
-# ---------------- Abruf ----------------
-def http_get(url, timeout=20):
-    req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+RUBRIKEN = {
+    "Welt": {
+        "icon": "🌐",
+        "feeds": [
+            ("Tagesschau", "https://www.tagesschau.de/index~rss2.xml"),
+            ("BBC World", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+        ],
+        "guardian": {"section": "world"},
+        "suchen": [],
+    },
+    "Wissenschaft & Medizin": {
+        "icon": "🔬",
+        "feeds": [
+            ("BBC Science", "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml"),
+            ("BBC Health", "https://feeds.bbci.co.uk/news/health/rss.xml"),
+        ],
+        "guardian": {"section": "science"},
+        "suchen": ["Medizin neue Entdeckung Medikament", "Astronomie Universum Entdeckung"],
+    },
+    "Technik & KI": {
+        "icon": "💻",
+        "feeds": [("BBC Technology", "https://feeds.bbci.co.uk/news/technology/rss.xml")],
+        "guardian": {"section": "technology"},
+        "suchen": ["KI Forschung", "KI Haftung Recht"],
+    },
+    "Mensch & Geist": {
+        "icon": "🧠",
+        "feeds": [],
+        "guardian": {"q": "psychology OR neuroscience OR brain", "section": "science"},
+        "suchen": ["Psychologie Gehirn Studie"],
+    },
+    "Kultur & Geschichte": {
+        "icon": "🏺",
+        "feeds": [],
+        "guardian": {"q": "archaeology OR ancient OR traditions"},
+        "suchen": ["Archäologie Fund", "Traditionen andere Kulturen"],
+    },
+    "Gute Nachrichten": {
+        "icon": "🌱",
+        "feeds": [
+            ("Good News Network", "https://www.goodnewsnetwork.org/feed/"),
+            ("Positive News", "https://www.positive.news/feed/"),
+        ],
+        "guardian": None,
+        "suchen": ["positive Nachrichten Hilfe Spende"],
+    },
+}
 
-def strip_html(s):
-    s = re.sub(r"<[^>]+>", " ", s or "")
-    s = html.unescape(s)
+AUSSCHLUSS = re.compile(
+    r"\b(sport\w*|fussball|fußball|bundesliga|champions league|premier league|formel 1|tennis|"
+    r"handball|olympi\w*|nba|nfl|football|cricket|rugby|promis?|celebrit\w*|klatsch|dax|"
+    r"börse\w*|boerse\w*|aktie\w*|aktienkurs\w*|dow jones|nasdaq|ftse|stock market|"
+    r"wetter\w*|weather forecast)\b",
+    re.I,
+)
+
+SYSTEM_BASIS = (
+    "Du bereitest Nachrichten für eine Person auf, die den Inhalt verstehen will. Regeln: "
+    "Nutze ausschliesslich den gelieferten Text. Erfinde nichts und ergänze kein eigenes Wissen. "
+    "Behalte Verneinungen und Einschränkungen genau bei (nicht, kein, ohne, soll, angeblich, "
+    "wird vermutet, kommt nicht zum Schluss) und verstärke oder schwäche sie nicht. "
+    "Nenne bei Behauptungen, wer sie aufstellt. Schreibe immer auf Deutsch, auch wenn der Text "
+    "in einer anderen Sprache ist. Kurze Sätze. Wichtig sind Ereignis, Ort und Grund. "
+    "Keine Wertung und keine Meinung. Wenn nur ein kurzer Teaser vorliegt, sage das im ersten Satz."
+)
+
+
+def geheim(name):
+    try:
+        return str(st.secrets.get(name, "") or "")
+    except Exception:
+        return ""
+
+
+def bereinige(s):
+    s = html.unescape(re.sub(r"<[^>]+>", " ", s or ""))
     return re.sub(r"\s+", " ", s).strip()
 
-def art_id(url):
-    return hashlib.md5(url.encode()).hexdigest()[:10]
+
+def parse_datum(s):
+    if not s:
+        return None
+    try:
+        d = parsedate_to_datetime(s)
+    except Exception:
+        try:
+            d = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        except Exception:
+            return None
+    if d is None:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d
+
+
+def mk(quelle, titel, teaser, url, datum, text=""):
+    return {
+        "id": hashlib.md5((url or titel).encode()).hexdigest()[:10],
+        "quelle": quelle,
+        "titel": bereinige(titel),
+        "teaser": bereinige(teaser),
+        "url": url,
+        "datum": datum,
+        "text": text or "",
+    }
+
 
 @st.cache_data(ttl=900, show_spinner=False)
-def lade_tagesschau():
+def lade_feed(name, url):
     try:
-        data = json.loads(http_get("https://www.tagesschau.de/api2u/homepage/"))
-        out = []
-        for it in data.get("news", []):
-            if it.get("type") not in (None, "story"):
-                continue
-            if (it.get("ressort") or "") not in TAGESSCHAU_RESSORTS:
-                continue
-            url = it.get("detailsweb") or it.get("shareURL")
-            if not url or not it.get("title"):
-                continue
-            out.append({"id": art_id(url), "quelle": "tagesschau", "titel": it["title"],
-                        "teaser": it.get("firstSentence") or "", "url": url,
-                        "details": it.get("details"), "text": None, "sprache": "de"})
-        return out, None
-    except Exception as e:
-        return [], f"Tagesschau nicht erreichbar ({e})"
+        r = requests.get(url, headers=UA, timeout=12)
+        r.raise_for_status()
+        root = ET.fromstring(r.content)
+    except Exception:
+        return [], f"{name} ist gerade nicht erreichbar."
+    out = []
+    for it in root.iter("item"):
+        t = it.findtext("title") or ""
+        link = (it.findtext("link") or "").strip()
+        if t and link:
+            out.append(mk(name, t, it.findtext("description") or "", link,
+                          parse_datum(it.findtext("pubDate"))))
+    atom = "{http://www.w3.org/2005/Atom}"
+    for en in root.iter(atom + "entry"):
+        t = en.findtext(atom + "title") or ""
+        ln = en.find(atom + "link")
+        link = ln.get("href") if ln is not None else ""
+        if t and link:
+            out.append(mk(name, t, en.findtext(atom + "summary") or "", link,
+                          parse_datum(en.findtext(atom + "updated"))))
+    return out[:12], ""
+
 
 @st.cache_data(ttl=900, show_spinner=False)
-def lade_guardian(key):
-    if not key:
-        return [], "Guardian übersprungen (kein GUARDIAN_API_KEY in den Secrets)."
+def lade_guardian(key, section, q):
+    params = {
+        "api-key": key,
+        "page-size": 10,
+        "order-by": "newest",
+        "show-fields": "trailText,bodyText",
+    }
+    if section:
+        params["section"] = section
+    if q:
+        params["q"] = q
     try:
-        q = urllib.parse.urlencode({"section": GUARDIAN_SECTIONS, "order-by": "newest",
-                                    "page-size": 12, "show-fields": "trailText,bodyText",
-                                    "api-key": key})
-        data = json.loads(http_get("https://content.guardianapis.com/search?" + q))
-        out = []
-        for r in data.get("response", {}).get("results", []):
-            f = r.get("fields", {})
-            out.append({"id": art_id(r["webUrl"]), "quelle": "guardian",
-                        "titel": r.get("webTitle", ""), "teaser": strip_html(f.get("trailText", "")),
-                        "url": r["webUrl"], "details": None,
-                        "text": strip_html(f.get("bodyText", "")) or None, "sprache": "en"})
-        return out, None
-    except Exception as e:
-        return [], f"Guardian nicht erreichbar ({e})"
+        r = requests.get("https://content.guardianapis.com/search", params=params,
+                          headers=UA, timeout=12)
+        r.raise_for_status()
+        res = r.json()["response"]["results"]
+    except Exception:
+        return [], "The Guardian ist gerade nicht erreichbar."
+    out = []
+    for x in res:
+        f = x.get("fields", {}) or {}
+        out.append(mk("The Guardian", x.get("webTitle", ""), f.get("trailText", ""),
+                      x.get("webUrl", ""), parse_datum(x.get("webPublicationDate")),
+                      (f.get("bodyText") or "")[:8000]))
+    return out, ""
+
 
 @st.cache_data(ttl=900, show_spinner=False)
-def lade_bbc():
+def lade_suche(q):
     try:
-        root = ET.fromstring(http_get(BBC_FEED))
-        out = []
-        for it in root.iter("item"):
-            url = (it.findtext("link") or "").strip()
-            if not url:
-                continue
-            desc = strip_html(it.findtext("description") or "")
-            out.append({"id": art_id(url), "quelle": "bbc", "titel": strip_html(it.findtext("title") or ""),
-                        "teaser": desc, "url": url, "details": None,
-                        "text": None, "sprache": "en"})
-        return out, None
-    except Exception as e:
-        return [], f"BBC nicht erreichbar ({e})"
+        try:
+            from ddgs import DDGS
+        except ImportError:
+            from duckduckgo_search import DDGS
+    except Exception:
+        return [], "Die Websuche ist nicht installiert."
+    out, hint = [], ""
+    for region in ("de-de", "wt-wt"):
+        try:
+            res = DDGS().news(q, region=region, safesearch="moderate",
+                              timelimit="m", max_results=8)
+        except Exception:
+            hint = "Die Websuche hat gerade nicht geantwortet."
+            continue
+        for r in res or []:
+            if r.get("url") and r.get("title"):
+                out.append(mk(r.get("source") or "Websuche", r["title"], r.get("body", ""),
+                              r["url"], parse_datum(r.get("date"))))
+    return out, ("" if out else hint)
+
+
+def aufbereiten(items):
+    gesehen_url, gesehen_titel, out = set(), set(), []
+    for i in items:
+        if not i["url"] or not i["titel"]:
+            continue
+        if AUSSCHLUSS.search(i["titel"] + " " + i["url"]):
+            continue
+        tk = re.sub(r"\W+", "", i["titel"].lower())
+        if i["url"] in gesehen_url or tk in gesehen_titel:
+            continue
+        gesehen_url.add(i["url"])
+        gesehen_titel.add(tk)
+        out.append(i)
+    out.sort(key=lambda i: i["datum"] or EPOCHE, reverse=True)
+    return out
+
+
+def lade_ansicht(ansicht):
+    art, wert = ansicht
+    items, hinweise = [], []
+    gkey = geheim("GUARDIAN_API_KEY")
+    if art == "rubrik":
+        cfg = RUBRIKEN[wert]
+        for name, url in cfg["feeds"]:
+            a, h = lade_feed(name, url)
+            items += a
+            if h:
+                hinweise.append(h)
+        g = cfg.get("guardian")
+        if g:
+            if gkey:
+                a, h = lade_guardian(gkey, g.get("section", ""), g.get("q", ""))
+                items += a
+                if h:
+                    hinweise.append(h)
+            else:
+                hinweise.append("The Guardian übersprungen (kein GUARDIAN_API_KEY in den Secrets).")
+        for q in cfg["suchen"]:
+            a, h = lade_suche(q)
+            items += a
+            if h:
+                hinweise.append(h)
+    else:
+        a, h = lade_suche(wert)
+        items += a
+        if h:
+            hinweise.append(h)
+        if gkey:
+            a, h = lade_guardian(gkey, "", wert)
+            items += a
+            if h:
+                hinweise.append(h)
+    return aufbereiten(items), sorted(set(hinweise))
+
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def lade_tagesschau_text(details_url):
-    data = json.loads(http_get(details_url))
-    teile = []
-    for blk in data.get("content", []):
-        if blk.get("type") in ("text", "headline", "box") and blk.get("value"):
-            teile.append(strip_html(blk["value"]))
-    return "\n\n".join(t for t in teile if t) or None
-
-def artikel_text(a):
-    """Bester verfügbarer Text. BBC liefert über den Feed nur den Teaser."""
-    if a["text"]:
-        return a["text"], False
-    if a["quelle"] == "tagesschau" and a.get("details"):
-        try:
-            t = lade_tagesschau_text(a["details"])
-            if t:
-                return t, False
-        except Exception:
-            pass
-    return (a["titel"] + ". " + a["teaser"]).strip(), True   # nur Teaser
-
-# ---------------- Groq ----------------
-def get_groq():
-    return Groq(api_key=st.secrets["GROQ_API_KEY"])
-
-@st.cache_data(ttl=600, show_spinner=False)
-def groq_modell():
-    prefs = ["llama-3.3-70b", "llama-4-maverick", "llama-4-scout", "gpt-oss-120b", "kimi-k2"]
+def hole_text(url):
     try:
-        ids = [m.id for m in get_groq().models.list().data]
-        ids = [i for i in ids if not any(x in i.lower() for x in ("whisper", "tts", "guard", "embed", "distil"))]
-        for p in prefs:
-            for i in ids:
-                if p in i.lower():
-                    return i
-        return ids[0] if ids else "openai/gpt-oss-120b"
+        import trafilatura
+        r = requests.get(url, headers=UA, timeout=12)
+        r.raise_for_status()
+        return (trafilatura.extract(r.text) or "")[:8000]
     except Exception:
-        return "openai/gpt-oss-120b"
+        return ""
 
-class GroqFehler(Exception):
-    pass
 
-def groq_chat(system, user, json_modus=False, max_tokens=900):
-    kw = {"response_format": {"type": "json_object"}} if json_modus else {}
-    letzte = None
-    for versuch in range(2):
-        try:
-            r = get_groq().chat.completions.create(
-                model=groq_modell(),
-                messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-                temperature=0.2, max_tokens=max_tokens, **kw)
-            return r.choices[0].message.content
-        except Exception as e:
-            letzte = e
-            time.sleep(4)
-    msg = str(letzte)
-    if "429" in msg or "rate" in msg.lower():
-        raise GroqFehler("Groq ist gerade ausgelastet. Bitte eine Minute warten und nochmal drücken.")
-    raise GroqFehler(f"Groq hat nicht geantwortet: {msg[:200]}")
+def artikeltext(i):
+    t = i.get("text") or ""
+    if len(t) < 600:
+        t2 = hole_text(i["url"])
+        if len(t2) > len(t):
+            t = t2
+    if len(t) < 600:
+        return (i["titel"] + ". " + i["teaser"]).strip(), True
+    return t[:7000], False
 
-SYS_ZUSAMMEN = (
-    "Du fasst eine Nachrichtenmeldung auf Deutsch zusammen. Der Text kann Deutsch oder Englisch sein. "
-    "Schreibe für das Vorlesen: kurze Sätze, keine Schachtelsätze, Abkürzungen ausschreiben. "
-    "Beantworte nur, was im Text steht: Was ist passiert? Wo? Warum? "
-    "Erfinde nichts. Steht etwas nicht im Text, schreibe 'Der Text sagt dazu nichts.' "
-    "Keine Wertung, keine Meinung, keine Einleitung. Höchstens 6 Sätze. "
-    "Zahlen und Verneinungen ('nicht', 'kein') genau übernehmen.")
-SYS_EINFACH = (
-    "Erkläre die Nachrichtenmeldung auf Deutsch in einfacher Sprache für jemanden ohne Vorwissen. "
-    "Sehr kurze Sätze. Schwierige Wörter kurz in Klammern erklären. Jede Aussage muss aus dem Text stammen. "
-    "Keine Wertung, nichts dazu erfinden. Höchstens 8 kurze Sätze. Verneinungen genau übernehmen.")
-SYS_VERGLEICH = (
-    "Du bekommst mehrere Meldungen zum selben Ereignis mit Nummern. Liste NUR inhaltliche Widersprüche "
-    "(unterschiedliche Ursache, Ort, Ablauf, Täter, Folgen, Aussage) und separat abweichende Zahlen. "
-    "Du entscheidest NIE, wer recht hat, und wertest nicht. Gibt es keine Widersprüche, gib leere Listen zurück. "
-    "Antworte NUR mit JSON: {\"widersprueche\": [{\"thema\": \"..\", \"a_nr\": 1, \"a_deutsch\": \"..\", "
-    "\"a_original\": \"wörtlicher Satz aus Meldung a_nr\", \"b_nr\": 2, \"b_deutsch\": \"..\", "
-    "\"b_original\": \"wörtlicher Satz aus Meldung b_nr\"}], \"zahlen\": [{\"thema\": \"..\", \"angaben\": \"..\"}]}. "
-    "'a_original' und 'b_original' müssen wörtlich im jeweiligen Text stehen.")
 
-def repair_json(raw):
-    s = re.sub(r"^```(json)?\s*|\s*```$", "", raw.strip(), flags=re.M)
-    m = re.search(r"\{.*\}", s, flags=re.S)
-    if not m:
-        raise ValueError("Kein JSON")
-    return re.sub(r",\s*([}\]])", r"\1", m.group(0))
+def groq_chat(system, user, max_tokens=700):
+    key = geheim("GROQ_API_KEY")
+    if not key:
+        raise RuntimeError("GROQ_API_KEY fehlt in den Secrets.")
+    from groq import Groq
+    r = Groq(api_key=key).chat.completions.create(
+        model=GROQ_MODELL,
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+        temperature=0.2,
+        max_tokens=max_tokens,
+    )
+    return r.choices[0].message.content.strip()
 
-# ---------------- Sprachausgabe (edge-tts, austauschbar) ----------------
-def tts_bytes(text, voice, rate):
+
+def paket(i):
+    text, teaser = artikeltext(i)
+    art = "nur Teaser (kein Volltext)" if teaser else "Volltext"
+    return (f"Quelle: {i['quelle']}\nTitel: {i['titel']}\nTextart: {art}\n\nText:\n{text}"), teaser
+
+
+def mach_zusammenfassung(i, einfach):
+    p, _ = paket(i)
+    umfang = ("3 bis 4 sehr kurze Sätze" if einfach else "4 bis 6 kurze Sätze")
+    aufgabe = f"\n\nAufgabe: Fasse auf Deutsch in {umfang} zusammen. Jeder Satz beginnt mit '- '."
+    return groq_chat(SYSTEM_BASIS, p + aufgabe)
+
+
+def mach_einfach(i):
+    p, _ = paket(i)
+    aufgabe = ("\n\nAufgabe: Erkläre in sehr einfachem Deutsch in 3 bis 5 kurzen Sätzen, "
+               "worum es geht. Erkläre schwierige Wörter kurz. Jeder Satz beginnt mit '- '.")
+    return groq_chat(SYSTEM_BASIS, p + aufgabe)
+
+
+def mach_vergleich(items):
+    bloecke = []
+    for n, i in enumerate(items, 1):
+        text, teaser = artikeltext(i)
+        art = " (nur Teaser)" if teaser else ""
+        bloecke.append(f"### Text {n}: {i['quelle']}{art}\nTitel: {i['titel']}\n{text[:3000]}")
+    system = (
+        "Du vergleichst Nachrichtentexte zum selben Ereignis. Liste NUR sachliche Widersprüche "
+        "auf: Ereignis, Ort, Grund, Verneinungen und wesentliche Tatsachen. Ignoriere "
+        "Wortwahl, Stil und kleine Zahlenunterschiede. Urteile nicht, welcher Text recht hat. "
+        "Erfinde nichts. Schreibe auf Deutsch. Format je Widerspruch: '- Thema: Quelle A sagt ..., "
+        "Quelle B sagt ...'. Gibt es keine Widersprüche, schreibe genau: 'Keine Widersprüche in den "
+        "vorliegenden Texten gefunden.' Wenn Texte nur Teaser sind, nenne das in einem Satz."
+    )
+    return groq_chat(system, "\n\n".join(bloecke), max_tokens=900)
+
+
+async def _tts(text, voice, rate):
     import edge_tts
-    async def run():
-        com = edge_tts.Communicate(text, voice=voice, rate=rate)
-        buf = bytearray()
-        async for ch in com.stream():
-            if ch["type"] == "audio":
-                buf.extend(ch["data"])
-        return bytes(buf)
-    try:
-        return asyncio.run(run())
-    except RuntimeError:
-        loop = asyncio.new_event_loop()
+    buf = b""
+    async for ch in edge_tts.Communicate(text, voice, rate=rate).stream():
+        if ch["type"] == "audio":
+            buf += ch["data"]
+    return buf
+
+
+def sprich(text, voice, rate):
+    sauber = re.sub(r"^\s*-\s*", "", text, flags=re.M).replace("*", "")
+    return asyncio.run(_tts(sauber, voice, rate))
+
+
+def zeit(d):
+    return d.astimezone(TZ).strftime("%d.%m. %H:%M") if d else ""
+
+
+def karte(i, einfach, voice, rate):
+    k = i["id"]
+    with st.container(border=True):
+        st.markdown(f"**{i['titel'].replace('*', '').strip()}**")
+        st.caption(" · ".join(x for x in (i["quelle"], zeit(i["datum"])) if x))
+        if i["teaser"]:
+            st.write(i["teaser"])
+        st.markdown(f"[Original lesen]({i['url']})")
+        c1, c2, c3 = st.columns(3)
         try:
-            return loop.run_until_complete(run())
-        finally:
-            loop.close()
+            if c1.button("Auf Deutsch zusammenfassen", key=f"bz_{k}", use_container_width=True):
+                with st.spinner("Fasse zusammen …"):
+                    st.session_state[f"z_{k}"] = mach_zusammenfassung(i, einfach)
+            if c2.button("Einfacher erklären", key=f"be_{k}", use_container_width=True):
+                with st.spinner("Erkläre einfacher …"):
+                    st.session_state[f"e_{k}"] = mach_einfach(i)
+            if c3.button("Vorlesen", key=f"bv_{k}", use_container_width=True):
+                if f"z_{k}" not in st.session_state:
+                    with st.spinner("Fasse zusammen …"):
+                        st.session_state[f"z_{k}"] = mach_zusammenfassung(i, einfach)
+                with st.spinner("Erzeuge Ton …"):
+                    st.session_state[f"a_{k}"] = sprich(st.session_state[f"z_{k}"], voice, rate)
+        except Exception as e:
+            st.error(f"Das hat nicht geklappt: {str(e)[:250]}")
+        if f"z_{k}" in st.session_state:
+            st.markdown("**Zusammenfassung**")
+            st.markdown(st.session_state[f"z_{k}"])
+            _, teaser = paket(i)
+            if teaser:
+                st.caption("Hinweis: Es lag nur der Teaser vor, nicht der ganze Artikel.")
+        if f"e_{k}" in st.session_state:
+            st.markdown("**Einfacher erklärt**")
+            st.markdown(st.session_state[f"e_{k}"])
+        if f"a_{k}" in st.session_state and st.session_state[f"a_{k}"]:
+            st.audio(st.session_state[f"a_{k}"], format="audio/mp3")
+        if not einfach:
+            st.checkbox("Zum Vergleichen wählen", key=f"v_{k}")
 
-# ---------------- Zustand ----------------
-if "res" not in st.session_state:
-    st.session_state.res = {}      # artikel-id -> {"sum","einfach","audio","hinweis"}
-if "vergleich" not in st.session_state:
-    st.session_state.vergleich = None
 
-def R(aid):
-    return st.session_state.res.setdefault(aid, {})
+# ---------- Oberfläche ----------
+if "einfach" not in st.session_state:
+    st.session_state["einfach"] = True
+if "ansicht" not in st.session_state:
+    st.session_state["ansicht"] = None
+if "anzahl" not in st.session_state:
+    st.session_state["anzahl"] = 12
 
-# ---------------- Kopf & Modus ----------------
-einfach = st.toggle("Einfacher Modus", value=True, key="modus_einfach")
+einfach = st.session_state["einfach"]
+gross = "min-height:3.4rem;font-size:1.2rem;" if einfach else "min-height:2.6rem;"
+st.markdown(f"<style>.stButton>button, .stFormSubmitButton>button{{{gross}}}</style>",
+            unsafe_allow_html=True)
+
 st.title("🌍 Weltblick")
 st.caption("Lies zuerst selbst. Die Knöpfe helfen nur, wenn du sie drückst.")
 
-css = "<style>.stButton>button{min-height:3rem;}"
-if einfach:
-    css += ".stButton>button{min-height:3.8rem;font-size:1.3rem;width:100%;} .stMarkdown p{font-size:1.2rem;line-height:1.6;}"
-st.markdown(css + "</style>", unsafe_allow_html=True)
+voice, rate = "de-DE-KatjaNeural", "-10%"
+with st.expander("Einstellungen"):
+    st.toggle("Einfacher Modus", key="einfach")
+    if not st.session_state["einfach"]:
+        voice = st.selectbox("Stimme", ["de-DE-KatjaNeural", "de-DE-ConradNeural",
+                                        "de-DE-AmalaNeural", "de-DE-KillianNeural"])
+        t = st.slider("Tempo (%)", -30, 10, -10)
+        rate = f"{t:+d}%"
+einfach = st.session_state["einfach"]
 
-voice, rate = STIMME, "-10%"
-if not einfach:
-    with st.expander("Einstellungen"):
-        voice = st.selectbox("Stimme", ["de-DE-KatjaNeural", "de-DE-ConradNeural", "de-DE-AmalaNeural",
-                                        "de-DE-SeraphinaMultilingualNeural", "de-DE-FlorianMultilingualNeural"],
-                             key="stimme")
-        tempo = st.slider("Sprechtempo (%)", -30, 10, -10, 5, key="tempo")
-        rate = f"{tempo:+d}%"
+namen = list(RUBRIKEN)
+for r in range(0, len(namen), 2):
+    cols = st.columns(2)
+    for c, n in zip(cols, namen[r:r + 2]):
+        if c.button(f"{RUBRIKEN[n]['icon']} {n}", key=f"rub_{n}", use_container_width=True):
+            st.session_state["ansicht"] = ("rubrik", n)
+            st.session_state["anzahl"] = 12
 
-# ---------------- Artikel laden ----------------
-guardian_key = st.secrets.get("GUARDIAN_API_KEY", "")
-LADER = {"tagesschau": lade_tagesschau, "guardian": lambda: lade_guardian(guardian_key), "bbc": lade_bbc}
-quellen_daten, ALLE = {}, {}
-with st.spinner("Meldungen werden geladen …"):
-    for q in QUELLEN:
-        arts, fehler = LADER[q["id"]]()
-        n = ANZAHL_EINFACH if einfach else ANZAHL_NORMAL
-        quellen_daten[q["id"]] = (arts[:n], fehler)
-        for a in arts:
-            ALLE[a["id"]] = a
+with st.form("suche"):
+    q = st.text_input("Thema suchen", placeholder="z. B. KI Haftung")
+    gesendet = st.form_submit_button("🔎 Suchen", use_container_width=True)
+if gesendet and q.strip():
+    st.session_state["ansicht"] = ("suche", q.strip())
+    st.session_state["anzahl"] = 12
 
-# ---------------- Aktionen ----------------
-def mache_zusammenfassung(a):
-    text, nur_teaser = artikel_text(a)
-    R(a["id"])["hinweis"] = "Nur Titel und Teaser verfügbar, kein Volltext." if nur_teaser else ""
-    R(a["id"])["sum"] = groq_chat(SYS_ZUSAMMEN, text[:MAX_ZEICHEN_ARTIKEL])
+ansicht = st.session_state["ansicht"]
+if ansicht is None:
+    st.caption("Wähle oben ein Thema oder suche etwas.")
+else:
+    titel = ansicht[1] if ansicht[0] == "rubrik" else f"Suche: {ansicht[1]}"
+    st.subheader(titel)
+    with st.spinner("Lade Meldungen …"):
+        items, hinweise = lade_ansicht(ansicht)
+    for h in hinweise:
+        st.info(h)
+    if not items:
+        st.info("Nichts gefunden.")
+    for i in items[: st.session_state["anzahl"]]:
+        karte(i, einfach, voice, rate)
+    if len(items) > st.session_state["anzahl"]:
+        if st.button("Mehr anzeigen", use_container_width=True):
+            st.session_state["anzahl"] += 12
+            st.rerun()
 
-def mache_einfach(a):
-    text, nur_teaser = artikel_text(a)
-    R(a["id"])["hinweis"] = "Nur Titel und Teaser verfügbar, kein Volltext." if nur_teaser else ""
-    R(a["id"])["einfach"] = groq_chat(SYS_EINFACH, text[:MAX_ZEICHEN_ARTIKEL])
+    if not einfach and items:
+        st.divider()
+        gewaehlt = [i for i in items if st.session_state.get(f"v_{i['id']}")]
+        if st.button("Unterschiede zeigen", use_container_width=True):
+            if len(gewaehlt) < 2 or len(gewaehlt) > 3:
+                st.warning("Wähle 2 bis 3 Meldungen zum selben Ereignis.")
+            else:
+                try:
+                    with st.spinner("Vergleiche …"):
+                        st.session_state["vergleich"] = mach_vergleich(gewaehlt)
+                except Exception as e:
+                    st.error(f"Das hat nicht geklappt: {str(e)[:250]}")
+        if st.session_state.get("vergleich"):
+            st.markdown("**Unterschiede**")
+            st.markdown(st.session_state["vergleich"])
 
-def mache_audio(a):
-    r = R(a["id"])
-    if not r.get("sum") and not r.get("einfach"):
-        mache_zusammenfassung(a)
-    vorlese = r.get("einfach") or r.get("sum")
-    r["audio"] = tts_bytes(vorlese, voice, rate)
+with st.expander("Meine Gedanken dazu"):
+    st.text_area("Nur für diese Sitzung, wird nicht gespeichert.", height=120,
+                 label_visibility="visible")
 
-def aktion(fn, a, label):
-    try:
-        with st.spinner(label):
-            fn(a)
-    except GroqFehler as e:
-        st.warning(str(e))
-    except Exception as e:
-        R(a["id"])["audio"] = None
-        st.warning(f"Das hat nicht geklappt: {str(e)[:200]}. Der Text steht trotzdem da.")
-
-# ---------------- Anzeige ----------------
-tabs = st.tabs([q["name"] for q in QUELLEN])
-for tab, q in zip(tabs, QUELLEN):
-    with tab:
-        arts, fehler = quellen_daten[q["id"]]
-        if fehler:
-            st.info(fehler)
-        for a in arts:
-            with st.container(border=True):
-                st.markdown(f"**{a['titel']}**")
-                if a["teaser"]:
-                    st.write(a["teaser"])
-                st.markdown(f"[Original lesen]({a['url']})" + ("  ·  Sprache: Englisch" if a["sprache"] == "en" else ""))
-                c1, c2, c3 = st.columns(3) if not einfach else (st.container(), st.container(), st.container())
-                if c1.button("Auf Deutsch zusammenfassen", key=f"s_{a['id']}"):
-                    aktion(mache_zusammenfassung, a, "Fasse zusammen …")
-                if c2.button("Einfacher erklären", key=f"e_{a['id']}"):
-                    aktion(mache_einfach, a, "Erkläre einfacher …")
-                if c3.button("Vorlesen", key=f"v_{a['id']}"):
-                    aktion(mache_audio, a, "Bereite Ton vor …")
-                r = R(a["id"])
-                if r.get("sum"):
-                    st.markdown("**Zusammenfassung**")
-                    st.write(r["sum"])
-                if r.get("einfach"):
-                    st.markdown("**Einfacher erklärt**")
-                    st.write(r["einfach"])
-                if r.get("hinweis"):
-                    st.caption(r["hinweis"])
-                if r.get("audio"):
-                    st.audio(r["audio"], format="audio/mpeg")
-                if not einfach:
-                    st.checkbox("Zum Vergleichen wählen", key=f"cmp_{a['id']}")
-
-# ---------------- Unterschiede zeigen ----------------
-if not einfach:
-    st.divider()
-    st.subheader("Unterschiede zeigen")
-    gewaehlt = [ALLE[k[4:]] for k, v in st.session_state.items()
-                if k.startswith("cmp_") and v and k[4:] in ALLE]
-    st.caption(f"{len(gewaehlt)} Meldung(en) gewählt. Wähle 2 bis 4 zum selben Ereignis.")
-    if st.button("Unterschiede zeigen", disabled=not (2 <= len(gewaehlt) <= 4)):
-        try:
-            with st.spinner("Vergleiche …"):
-                texte = {}
-                teile = []
-                for i, a in enumerate(gewaehlt, 1):
-                    t, _ = artikel_text(a)
-                    texte[i] = t[:MAX_ZEICHEN_VERGLEICH]
-                    teile.append(f"MELDUNG {i} ({a['quelle']}):\n{texte[i]}")
-                raw = groq_chat(SYS_VERGLEICH, "\n\n".join(teile), json_modus=True, max_tokens=1500)
-                st.session_state.vergleich = {"data": json.loads(repair_json(raw)),
-                                              "texte": texte, "arts": gewaehlt}
-        except GroqFehler as e:
-            st.warning(str(e))
-        except Exception as e:
-            st.warning(f"Vergleich fehlgeschlagen: {str(e)[:200]}")
-    v = st.session_state.vergleich
-    if v:
-        d, texte, arts = v["data"], v["texte"], v["arts"]
-        def quelle_von(nr):
-            try:
-                a = arts[int(nr) - 1]
-                return f"[{a['quelle']}]({a['url']})", texte.get(int(nr), "")
-            except Exception:
-                return "?", ""
-        wid = d.get("widersprueche", [])
-        if not wid:
-            st.success("Keine Widersprüche gefunden. Das heisst nicht, dass es keine gibt.")
-        for w in wid:
-            qa, ta = quelle_von(w.get("a_nr"))
-            qb, tb = quelle_von(w.get("b_nr"))
-            st.markdown(f"**{w.get('thema','')}**")
-            ok_a = (w.get("a_original", "") or "x") in ta
-            ok_b = (w.get("b_original", "") or "x") in tb
-            st.write(f"{qa}: {w.get('a_deutsch','')}")
-            st.caption(f"Original: {w.get('a_original','')}" + ("" if ok_a else "  (nicht wörtlich im Text gefunden, bitte im Original prüfen)"))
-            st.write(f"{qb}: {w.get('b_deutsch','')}")
-            st.caption(f"Original: {w.get('b_original','')}" + ("" if ok_b else "  (nicht wörtlich im Text gefunden, bitte im Original prüfen)"))
-        for z in d.get("zahlen", []):
-            st.caption(f"Zahlen ({z.get('thema','')}): {z.get('angaben','')}")
-        st.caption("Die KI listet nur Unterschiede. Wer recht hat, entscheidest du.")
-
-    with st.expander("Meine Gedanken dazu (nur in dieser Sitzung)"):
-        st.text_area("Notiz", key="gedanken", label_visibility="collapsed")
+st.caption(f"Weltblick {VERSION}")
