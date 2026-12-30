@@ -1,3 +1,6 @@
-streamlit
+streamlit>=1.40
+requests
 groq
 edge-tts
+ddgs
+trafilatura
