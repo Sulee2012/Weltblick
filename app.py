@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import requests
 import streamlit as st
 
-VERSION = "v0.2"
+VERSION = "v0.3"
 st.set_page_config(page_title="Weltblick", page_icon="🌍", layout="centered")
 
 UA = {"User-Agent": "Mozilla/5.0 (Weltblick, privater Nachrichtenleser)"}
@@ -347,6 +347,150 @@ def mach_vergleich(items):
     return _chat(system, "\n\n".join(bloecke), max_tokens=900)
 
 
+PUNKTE = ["Heutige Lage", "Zeitleiste", "Positionen", "Haltung des Auslands",
+          "Offene und umstrittene Fragen"]
+PUNKT_SUCHE = {
+    "Heutige Lage": "aktuelle Lage",
+    "Zeitleiste": "Geschichte Chronologie Hintergrund",
+    "Positionen": "Positionen Standpunkte Parteien",
+    "Haltung des Auslands": "internationale Reaktionen Ausland",
+    "Offene und umstrittene Fragen": "umstritten offene Fragen Kritik",
+}
+SYSTEM_QUELLEN = (
+    "Du erstellst Hintergrundwissen zu einer Nachricht, ausschliesslich aus den gelieferten "
+    "Quellen Q1, Q2, ... Regeln: Erfinde nichts und nutze kein eigenes Wissen. Jede Sachaussage "
+    "endet mit der Quelle in eckigen Klammern, zum Beispiel [Q2]. Was in den Quellen nicht steht, "
+    "schreibst du als 'nicht belegt'. Widersprechen sich Quellen, nenne beide Sichtweisen mit "
+    "Quelle. Behalte Verneinungen und Einschränkungen genau bei. Keine Wertung. Schreibe auf "
+    "Deutsch in kurzen Sätzen. Jeder Satz beginnt mit '- '."
+)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def suche_quellen(anfrage, ausser_url, max_quellen=3, zeichen=2000):
+    try:
+        try:
+            from ddgs import DDGS
+        except ImportError:
+            from duckduckgo_search import DDGS
+    except Exception:
+        return [], "Die Websuche ist nicht installiert."
+    treffer = []
+    for region in ("de-de", "wt-wt"):
+        try:
+            res = DDGS().text(anfrage, region=region, safesearch="moderate", max_results=8)
+        except Exception:
+            continue
+        treffer += list(res or [])
+    out, domains = [], set()
+    for r in treffer:
+        url = r.get("href") or r.get("url") or ""
+        titel = bereinige(r.get("title", ""))
+        if not url or not titel or url == ausser_url:
+            continue
+        dom = re.sub(r"^https?://(www\.)?", "", url).split("/")[0]
+        if dom in domains or AUSSCHLUSS.search(titel + " " + url):
+            continue
+        text = hole_text(url)[:zeichen]
+        if len(text) < 300:
+            text = bereinige(r.get("body", ""))[:zeichen]
+        if len(text) < 80:
+            continue
+        domains.add(dom)
+        out.append({"titel": titel, "url": url, "text": text, "dom": dom})
+        if len(out) >= max_quellen:
+            break
+    return out, ("" if out else "Es wurden keine passenden Quellen gefunden.")
+
+
+def quellenblock(i, quellen, zeichen):
+    text, teaser = artikeltext(i)
+    teile = [f"### Q1: {i['quelle']} (ursprüngliche Meldung){' (nur Teaser)' if teaser else ''}\n"
+             f"Titel: {i['titel']}\n{text[:zeichen]}"]
+    for n, q in enumerate(quellen, 2):
+        teile.append(f"### Q{n}: {q['dom']}\nTitel: {q['titel']}\n{q['text']}")
+    return "\n\n".join(teile)
+
+
+def quellenliste(i, quellen):
+    zeilen = [f"- Q1: [{i['quelle']}: {i['titel'][:70]}]({i['url']})"]
+    for n, q in enumerate(quellen, 2):
+        zeilen.append(f"- Q{n}: [{q['dom']}: {q['titel'][:70]}]({q['url']})")
+    return "\n".join(zeilen)
+
+
+def mach_hintergrund(i):
+    quellen, hint = suche_quellen(i["titel"], i["url"])
+    block = quellenblock(i, quellen, 2000)
+    aufgabe = (
+        "\n\nAufgabe: Erstelle Hintergrund zu dieser Meldung in genau diesen fünf Abschnitten. "
+        "Beginne jeden Abschnitt mit einer eigenen Zeile '### ' und dem Namen: "
+        + ", ".join(PUNKTE) + ". Je Abschnitt 2 bis 5 Sätze. Bei der Zeitleiste nenne Daten nur, "
+        "wenn sie in den Quellen stehen."
+    )
+    antwort = _chat(SYSTEM_QUELLEN, block + aufgabe, max_tokens=1100)
+    return {"text": antwort, "liste": quellenliste(i, quellen), "hinweis": hint}
+
+
+def mach_mehr(i, punkt):
+    anfrage = f"{i['titel']} {PUNKT_SUCHE[punkt]}"
+    quellen, hint = suche_quellen(anfrage, i["url"], 3, 2200)
+    block = quellenblock(i, quellen, 1500)
+    aufgabe = (f"\n\nAufgabe: Vertiefe nur diesen Punkt: {punkt}. 5 bis 8 Sätze, "
+               "ausschliesslich aus den Quellen, mit Quellenangabe je Aussage.")
+    antwort = _chat(SYSTEM_QUELLEN, block + aufgabe, max_tokens=900)
+    return {"text": antwort, "liste": quellenliste(i, quellen), "hinweis": hint}
+
+
+def teile_abschnitte(text):
+    stuecke = re.split(r"^###\s*", text, flags=re.M)
+    out = {}
+    for s in stuecke:
+        s = s.strip()
+        if not s:
+            continue
+        kopf, _, rest = s.partition("\n")
+        out[kopf.strip(" :*#")] = rest.strip()
+    return out
+
+
+def zeige_hintergrund(i):
+    k = i["id"]
+    bg = st.session_state.get(f"h_{k}")
+    if not bg:
+        return
+    st.markdown("**Hintergrund mit Quellen**")
+    if bg["hinweis"]:
+        st.info(bg["hinweis"])
+    abschnitte = teile_abschnitte(bg["text"])
+    if not any(p in abschnitte for p in PUNKTE):
+        st.markdown(bg["text"])
+    else:
+        for n, p in enumerate(PUNKTE):
+            if p not in abschnitte:
+                continue
+            st.markdown(f"##### {p}")
+            st.markdown(abschnitte[p])
+            if st.button("Mehr dazu", key=f"bm_{k}_{n}", use_container_width=True):
+                try:
+                    with st.spinner("Suche genauer …"):
+                        st.session_state[f"m_{k}_{n}"] = mach_mehr(i, p)
+                except Exception as e:
+                    st.error(f"Das hat nicht geklappt: {str(e)[:250]}")
+            mehr = st.session_state.get(f"m_{k}_{n}")
+            if mehr:
+                st.markdown("*Vertieft:*")
+                st.markdown(mehr["text"])
+                if mehr["hinweis"]:
+                    st.caption(mehr["hinweis"])
+                st.caption("Quellen dazu:")
+                st.markdown(mehr["liste"])
+    st.caption("Quellen:")
+    st.markdown(bg["liste"])
+    st.caption("Die KI fasst nur zusammen, was die Quellen sagen. Prüfe wichtige Punkte selbst.")
+
+
+
 async def _tts(text, voice, rate):
     import edge_tts
     buf = b""
@@ -387,6 +531,9 @@ def karte(i, einfach, voice, rate):
                         st.session_state[f"z_{k}"] = mach_zusammenfassung(i, einfach)
                 with st.spinner("Erzeuge Ton …"):
                     st.session_state[f"a_{k}"] = sprich(st.session_state[f"z_{k}"], voice, rate)
+            if st.button("🔎 Hintergrund mit Quellen", key=f"bh_{k}", use_container_width=True):
+                with st.spinner("Suche Quellen und erstelle Hintergrund …"):
+                    st.session_state[f"h_{k}"] = mach_hintergrund(i)
         except Exception as e:
             st.error(f"Das hat nicht geklappt: {str(e)[:250]}")
         if f"z_{k}" in st.session_state:
@@ -400,6 +547,7 @@ def karte(i, einfach, voice, rate):
             st.markdown(st.session_state[f"e_{k}"])
         if f"a_{k}" in st.session_state and st.session_state[f"a_{k}"]:
             st.audio(st.session_state[f"a_{k}"], format="audio/mp3")
+        zeige_hintergrund(i)
         if not einfach:
             st.checkbox("Zum Vergleichen wählen", key=f"v_{k}")
 
