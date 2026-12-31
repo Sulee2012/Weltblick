@@ -1,6 +1,6 @@
-streamlit>=1.40
+streamlit
+feedparser
 requests
-groq
+beautifulsoup4
 edge-tts
-ddgs
-trafilatura
+groq
