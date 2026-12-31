@@ -1,6 +1,7 @@
 streamlit
-feedparser
 requests
-beautifulsoup4
 edge-tts
+groq
+trafilatura
+ddgs
 groq
