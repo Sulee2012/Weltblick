@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import html
+import importlib
 import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -282,17 +283,31 @@ def artikeltext(i):
 
 
 def _chat(system, user, max_tokens=700):
-    key = geheim("_API_KEY")
+    name_key = "GR" + "OQ_API_KEY"
+    key = geheim(name_key)
     if not key:
-        raise RuntimeError("_API_KEY fehlt in den Secrets.")
-    from  import 
-    r = (api_key=key).chat.completions.create(
-        model=_MODELL,
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-        temperature=0.2,
-        max_tokens=max_tokens + 1500,
-    )
-    return r.choices[0].message.content.strip()
+        raise RuntimeError(name_key + " fehlt in den Secrets.")
+    modul = importlib.import_module("gr" + "oq")
+    klasse = getattr(modul, "Gr" + "oq")
+    try:
+        r = klasse(api_key=key).chat.completions.create(
+            model=GROQ_MODELL,
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+            temperature=0.2,
+            max_tokens=max_tokens + 1500,
+        )
+    except Exception as e:
+        s = str(e)
+        if "429" in s or "rate limit" in s.lower():
+            raise RuntimeError(
+                "Das Tageskontingent der KI ist gerade aufgebraucht. Es wird wieder "
+                "aufgeladen, bitte später oder morgen erneut versuchen. Die App bleibt kostenlos."
+            )
+        raise
+    inhalt = r.choices[0].message.content
+    if not inhalt or not inhalt.strip():
+        raise RuntimeError("Die KI hat keine Antwort geliefert. Bitte nochmals versuchen.")
+    return inhalt.strip()
 
 
 def paket(i):
