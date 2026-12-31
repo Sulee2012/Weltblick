@@ -15,7 +15,7 @@ st.set_page_config(page_title="Weltblick", page_icon="🌍", layout="centered")
 
 UA = {"User-Agent": "Mozilla/5.0 (Weltblick, privater Nachrichtenleser)"}
 TZ = ZoneInfo("Europe/Berlin")
-GROQ_MODELL = "llama-3.3-70b-versatile"
+GROQ_MODELL = "openai/gpt-oss-120b"
 EPOCHE = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 RUBRIKEN = {
@@ -281,16 +281,16 @@ def artikeltext(i):
     return t[:7000], False
 
 
-def groq_chat(system, user, max_tokens=700):
-    key = geheim("GROQ_API_KEY")
+def _chat(system, user, max_tokens=700):
+    key = geheim("_API_KEY")
     if not key:
-        raise RuntimeError("GROQ_API_KEY fehlt in den Secrets.")
-    from groq import Groq
-    r = Groq(api_key=key).chat.completions.create(
-        model=GROQ_MODELL,
+        raise RuntimeError("_API_KEY fehlt in den Secrets.")
+    from  import 
+    r = (api_key=key).chat.completions.create(
+        model=_MODELL,
         messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
         temperature=0.2,
-        max_tokens=max_tokens,
+        max_tokens=max_tokens + 1500,
     )
     return r.choices[0].message.content.strip()
 
@@ -305,14 +305,14 @@ def mach_zusammenfassung(i, einfach):
     p, _ = paket(i)
     umfang = ("3 bis 4 sehr kurze Sätze" if einfach else "4 bis 6 kurze Sätze")
     aufgabe = f"\n\nAufgabe: Fasse auf Deutsch in {umfang} zusammen. Jeder Satz beginnt mit '- '."
-    return groq_chat(SYSTEM_BASIS, p + aufgabe)
+    return _chat(SYSTEM_BASIS, p + aufgabe)
 
 
 def mach_einfach(i):
     p, _ = paket(i)
     aufgabe = ("\n\nAufgabe: Erkläre in sehr einfachem Deutsch in 3 bis 5 kurzen Sätzen, "
                "worum es geht. Erkläre schwierige Wörter kurz. Jeder Satz beginnt mit '- '.")
-    return groq_chat(SYSTEM_BASIS, p + aufgabe)
+    return _chat(SYSTEM_BASIS, p + aufgabe)
 
 
 def mach_vergleich(items):
@@ -329,7 +329,7 @@ def mach_vergleich(items):
         "Quelle B sagt ...'. Gibt es keine Widersprüche, schreibe genau: 'Keine Widersprüche in den "
         "vorliegenden Texten gefunden.' Wenn Texte nur Teaser sind, nenne das in einem Satz."
     )
-    return groq_chat(system, "\n\n".join(bloecke), max_tokens=900)
+    return _chat(system, "\n\n".join(bloecke), max_tokens=900)
 
 
 async def _tts(text, voice, rate):
