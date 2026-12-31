@@ -7,7 +7,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
-VERSION = "v0.2"
+VERSION = "v0.2.1"
 st.set_page_config(page_title="Meine Weltkarte", page_icon="📍", layout="centered")
 
 TZ = ZoneInfo("Europe/Berlin")
@@ -35,7 +35,7 @@ STANDARD = {
     "Grau": "Beobachten, noch unklar",
 }
 MAX_ZEILEN = 2000
-NOTIZ_MAX = 1000
+NOTIZ_MAX = 5000
 
 st.markdown(
     """
@@ -87,6 +87,14 @@ def datum_obj(s):
         return datetime.strptime(s, "%Y-%m-%d").date()
     except Exception:
         return datetime.now(TZ).date()
+
+
+def zaehler(text):
+    n = len(text)
+    if n > NOTIZ_MAX:
+        st.error(f"{n} / {NOTIZ_MAX} Zeichen. Der Text ist {n - NOTIZ_MAX} Zeichen zu lang.")
+    else:
+        st.caption(f"{n} / {NOTIZ_MAX} Zeichen")
 
 
 def pruefe_csv(df):
@@ -228,12 +236,16 @@ else:
 farbe = st.selectbox("Farbe", list(FARBEN), format_func=farb_text, key="farbe_neu")
 datum = st.date_input("Datum", value=heute, max_value=heute,
                       format="DD.MM.YYYY", key=f"dat_{fz}")
-notiz = st.text_area("Notiz (freiwillig)", max_chars=NOTIZ_MAX, height=130, key=f"not_{fz}")
+notiz = st.text_area("Notiz (freiwillig)", height=130, key=f"not_{fz}")
+zaehler(notiz)
 link = st.text_input("Link zum Artikel (freiwillig)", max_chars=300, key=f"lnk_{fz}")
 
 if st.button("📍 Marker setzen"):
     if wahl is None:
         st.warning("Bitte zuerst einen Ort suchen und auswählen.")
+    elif len(notiz) > NOTIZ_MAX:
+        st.warning(f"Die Notiz ist {len(notiz) - NOTIZ_MAX} Zeichen zu lang. "
+                   "Bitte kürzen, es wurde nichts gespeichert.")
     elif link.strip() and not re.match(r"^https?://", link.strip()):
         st.warning("Der Link muss mit http:// oder https:// beginnen.")
     else:
@@ -282,14 +294,17 @@ else:
                                       key=f"ef_{n}_{ez}")
                     ed = st.date_input("Datum", value=datum_obj(z["datum"]), max_value=heute,
                                        format="DD.MM.YYYY", key=f"ed_{n}_{ez}")
-                    en = st.text_area("Notiz", value=z["notiz"], max_chars=NOTIZ_MAX,
-                                      height=130, key=f"en_{n}_{ez}")
+                    en = st.text_area("Notiz", value=z["notiz"], height=130,
+                                      key=f"en_{n}_{ez}")
                     el = st.text_input("Link", value=z["link"], max_chars=300,
                                        key=f"el_{n}_{ez}")
                     s = st.form_submit_button("💾 Änderung speichern")
                     a = st.form_submit_button("Abbrechen")
                 if s:
-                    if el.strip() and not re.match(r"^https?://", el.strip()):
+                    if len(en) > NOTIZ_MAX:
+                        st.error(f"{len(en)} / {NOTIZ_MAX} Zeichen. Die Notiz ist "
+                                 f"{len(en) - NOTIZ_MAX} Zeichen zu lang, es wurde nichts gespeichert.")
+                    elif el.strip() and not re.match(r"^https?://", el.strip()):
                         st.warning("Der Link muss mit http:// oder https:// beginnen.")
                     else:
                         st.session_state["punkte"].loc[n, ["farbe", "datum", "notiz", "link", "bedeutung"]] = [
