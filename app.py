@@ -283,7 +283,8 @@ if st.session_state["meldung"]:
     art, text = st.session_state["meldung"]
     (st.success if art == "ok" else st.warning)(text)
     st.session_state["meldung"] = None
-    tab_news, tab_karte = st.tabs(["📰 Nachrichten", "📍 Meine Karte"])
+
+tab_news, tab_karte = st.tabs(["📰 Nachrichten", "📍 Meine Karte"])
 
 with tab_news:
     st.subheader("🌍 Weltnachrichten")
