@@ -344,7 +344,7 @@ with tab_news:
                         x for x in st.session_state["merkliste"] if x["link"] != m["link"]
                     ]
                     st.rerun()
-                    with tab_karte:
+with tab_karte:
     st.subheader("📍 Meine Karte")
 
     merk = st.session_state["merkliste"]
